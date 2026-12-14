@@ -3,7 +3,9 @@
 //! 核心逻辑移植自 oh-my-gitty 的 `src-tauri/src/version.rs`，
 //! 把 std::fs 换成 IDE 宿主提供的项目文件读写能力（project.read / project.write）。
 
-use openidea_plugin::{Error, Invocation, NotificationLevel, PickItem, Plugin, host, register_plugin};
+use openidea_plugin::{
+    Error, Invocation, NotificationLevel, PickItem, Plugin, host, register_plugin,
+};
 
 #[derive(Clone, Copy, Debug)]
 enum Kind {
@@ -259,12 +261,10 @@ fn apply_level(
     Ok(format!("{a}.{b}.{c}{suffix}"))
 }
 
-fn bump<F: Fs>(fs: &F, level: &str) -> Result<BumpResult, Error> {
+fn bump<F: Fs>(fs: &F, target: &str) -> Result<BumpResult, Error> {
     let files = detect_version_files(fs);
     let primary = files.first().ok_or("未检测到可识别的版本文件")?.clone();
-    let (major, minor, patch, suffix) =
-        parse_version(&primary.version).ok_or("版本号格式无法识别")?;
-    let new_version = apply_level(major, minor, patch, &suffix, level)?;
+    parse_version(target).ok_or("目标版本号格式无法识别，请使用 x.y 或 x.y.z")?;
 
     let mut updated = Vec::new();
     for file in &files {
@@ -276,7 +276,7 @@ fn bump<F: Fs>(fs: &F, level: &str) -> Result<BumpResult, Error> {
         };
         let mut next = String::with_capacity(content.len() + 4);
         next.push_str(&content[..start]);
-        next.push_str(&new_version);
+        next.push_str(target);
         next.push_str(&content[end..]);
         fs.write(&file.path, &next)
             .map_err(|e| Error::from(format!("写入 {} 失败：{}", file.path, e)))?;
@@ -286,7 +286,7 @@ fn bump<F: Fs>(fs: &F, level: &str) -> Result<BumpResult, Error> {
 
     Ok(BumpResult {
         old_version: primary.version,
-        new_version,
+        new_version: target.to_string(),
         updated,
     })
 }
@@ -350,7 +350,7 @@ impl Main {
         Ok(Some(body))
     }
 
-    /// 选择 major / minor / patch 后批量升级所有识别到的版本文件。
+    /// 选择 major / minor / patch / 自定义版本号后批量升级所有识别到的版本文件。
     fn bump_version(&self) -> Result<Option<String>, Error> {
         let project = self.project()?;
         let fs = HostFs { project: &project };
@@ -364,18 +364,41 @@ impl Main {
                 .unwrap_or_else(|_| primary.version.clone())
         };
         let items = [
-            PickItem::new("patch", "修订版本 (Patch)")
-                .description(&format!("{} → {}", primary.version, preview("patch"))),
-            PickItem::new("minor", "次版本 (Minor)")
-                .description(&format!("{} → {}", primary.version, preview("minor"))),
-            PickItem::new("major", "主版本 (Major)")
-                .description(&format!("{} → {}", primary.version, preview("major"))),
+            PickItem::new("patch", "修订版本 (Patch)").description(&format!(
+                "{} → {}",
+                primary.version,
+                preview("patch")
+            )),
+            PickItem::new("minor", "次版本 (Minor)").description(&format!(
+                "{} → {}",
+                primary.version,
+                preview("minor")
+            )),
+            PickItem::new("major", "主版本 (Major)").description(&format!(
+                "{} → {}",
+                primary.version,
+                preview("major")
+            )),
+            PickItem::new("custom", "自定义版本号 (Custom)")
+                .description("手动输入目标版本号，例如 2.0.0"),
         ];
-        let Some(level) = host::pick("选择升级级别", &items)? else {
+        let Some(choice) = host::pick("选择升级级别", &items)? else {
             return Ok(None);
         };
 
-        let target = preview(&level);
+        let target = if choice == "custom" {
+            let Some(input) = host::input("输入目标版本号（如 2.0.0）", Some(&primary.version))?
+            else {
+                return Ok(None);
+            };
+            let trimmed = input.trim();
+            if parse_version(trimmed).is_none() {
+                return Err("目标版本号格式无法识别，请使用 x.y 或 x.y.z".into());
+            }
+            trimmed.to_string()
+        } else {
+            preview(&choice)
+        };
         let body = format!(
             "将 {} 个版本文件从 {} 升级到 {}：\n{}",
             files.len(),
@@ -391,7 +414,7 @@ impl Main {
             return Ok(None);
         }
 
-        let result = bump(&fs, &level)?;
+        let result = bump(&fs, &target)?;
         let summary = format!(
             "版本已升级：{} → {}（更新 {} 个文件）",
             result.old_version,
@@ -492,14 +515,11 @@ mod tests {
             ("Cargo.toml", "[package]\nversion = \"1.4.0\"\n"),
             ("pyproject.toml", "[project]\nversion = \"1.4.0\"\n"),
         ]);
-        let result = bump(&fs, "minor").unwrap();
+        let result = bump(&fs, "1.5.0").unwrap();
         assert_eq!(result.old_version, "1.4.0");
         assert_eq!(result.new_version, "1.5.0");
         assert_eq!(result.updated.len(), 3);
-        assert_eq!(
-            fs.get("package.json"),
-            "{\n  \"version\": \"1.5.0\"\n}\n"
-        );
+        assert_eq!(fs.get("package.json"), "{\n  \"version\": \"1.5.0\"\n}\n");
         assert_eq!(fs.get("Cargo.toml"), "[package]\nversion = \"1.5.0\"\n");
     }
 
@@ -523,6 +543,54 @@ mod tests {
         assert_eq!(
             project.read_file("package.json").unwrap(),
             "{\n  \"version\": \"1.5.0\"\n}\n"
+        );
+    }
+
+    #[test]
+    fn bump_command_accepts_custom_version() {
+        let host = openidea_plugin::mock::MockHost::install();
+        host.add_file("package.json", "{\n  \"version\": \"1.4.0\"\n}\n");
+        host.add_file("Cargo.toml", "[package]\nversion = \"1.4.0\"\n");
+        host.answer_next_prompt(Some(&["custom"])); // pick 自定义版本号
+        host.answer_next_prompt(Some(&["2.1.0-beta.1"])); // input 目标版本
+        host.answer_next_prompt(Some(&[])); // confirm
+
+        let mut plugin = Main;
+        let out = plugin
+            .run_command("bump-version", &host.invocation(), None)
+            .unwrap()
+            .unwrap();
+        assert!(out.contains("1.4.0 → 2.1.0-beta.1"), "summary = {out}");
+
+        let project = host::invoking_project().unwrap();
+        assert_eq!(
+            project.read_file("package.json").unwrap(),
+            "{\n  \"version\": \"2.1.0-beta.1\"\n}\n"
+        );
+        assert_eq!(
+            project.read_file("Cargo.toml").unwrap(),
+            "[package]\nversion = \"2.1.0-beta.1\"\n"
+        );
+    }
+
+    #[test]
+    fn bump_command_rejects_invalid_custom_version() {
+        let host = openidea_plugin::mock::MockHost::install();
+        host.add_file("package.json", "{\"version\": \"1.4.0\"}");
+        host.answer_next_prompt(Some(&["custom"]));
+        host.answer_next_prompt(Some(&["v2"]));
+
+        let mut plugin = Main;
+        let err = plugin
+            .run_command("bump-version", &host.invocation(), None)
+            .unwrap_err();
+        assert!(err.to_string().contains("目标版本号格式无法识别"), "{err}");
+        assert_eq!(
+            host::invoking_project()
+                .unwrap()
+                .read_file("package.json")
+                .unwrap(),
+            "{\"version\": \"1.4.0\"}"
         );
     }
 
