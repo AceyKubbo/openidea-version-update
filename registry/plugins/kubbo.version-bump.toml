@@ -4,4 +4,4 @@ suggest = ["package.json", "Cargo.toml", "pyproject.toml", "pubspec.yaml", "taur
 [[versions]]
 version = "0.6.0"
 package = "https://github.com/AceyKubbo/openidea-version-update/releases/download/v0.6.0/kubbo.version-bump-0.6.0.oiplugin"
-sha256 = "db145fa92ac0daed9a588f20f6ac34f3a960123efe8bfecfc11434c986e2db34"
+sha256 = "cfc5b05f099a28fffab1fb741caca42a177943263c80945562a27230b78979c6"
