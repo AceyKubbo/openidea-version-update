@@ -60,11 +60,32 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Build release notes from CHANGELOG.md
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python3 - "${GITHUB_REF_NAME}" <<'PY' > release-notes.md
+          import re
+          import sys
+
+          tag = sys.argv[1]
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          match = re.search(
+              rf"^## {re.escape(tag)}[ \t]*\r?\n(.*?)(?=^## |\Z)",
+              text,
+              re.MULTILINE | re.DOTALL,
+          )
+          if match is None:
+              raise SystemExit(f"CHANGELOG.md 中缺少 {tag} 段落")
+          print(match.group(1).strip())
+          PY
+          cat release-notes.md
+
       - name: Attach package to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 || \
-            gh release create "${GITHUB_REF_NAME}" --generate-notes
+            gh release create "${GITHUB_REF_NAME}" --notes-file release-notes.md
+          gh release edit "${GITHUB_REF_NAME}" --notes-file release-notes.md
           gh release upload "${GITHUB_REF_NAME}" *.oiplugin --clobber
