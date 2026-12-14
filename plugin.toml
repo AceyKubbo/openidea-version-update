@@ -1,7 +1,7 @@
 id = "kubbo.version-bump"
 name = "工程版本升级"
-version = "0.5.0"
-description = "一键批量升级当前工程中识别到的版本文件（package.json / Cargo.toml / pyproject.toml / pubspec.yaml / tauri.conf.json 等），只替换版本号字面量，保持原有排版。"
+version = "0.6.0"
+description = "分别展示并勾选升级工程内多个包管理文件（package.json / Cargo.toml / pyproject.toml / pubspec.yaml / tauri.conf.json 等）的版本，只替换版本号字面量，保持原有排版。"
 authors = ["kubbo"]
 # Marketplace categories (up to 3): languages, themes, icon-themes, linters,
 # vcs, ai, frameworks, tools, other.

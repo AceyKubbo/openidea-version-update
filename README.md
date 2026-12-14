@@ -1,17 +1,17 @@
 # 工程版本升级（kubbo.version-bump）
 
-一个 OpenIdea 插件：一键批量升级当前工程中识别到的版本文件。功能移植自 [oh-my-gitty](https://github.com/AceyKubbo/oh-my-gitty) 的「升级版本」能力，只替换版本号字面量，完整保留文件原有排版与后缀。
+一个 OpenIdea 插件：一个工程里可能存在多个包管理文件（如前端 `package.json`、Rust `Cargo.toml`、Python `pyproject.toml`），插件把每个文件视为独立工程，**分别展示各自版本、可勾选部分工程独立升级**。功能移植自 [oh-my-gitty](https://github.com/AceyKubbo/oh-my-gitty) 的「升级版本」能力，只替换版本号字面量，完整保留文件原有排版与后缀。
 
 ## 功能
 
-- **查看版本文件**：列出当前工程中识别到的版本文件、格式与当前版本。
-- **升级工程版本**：选择 `patch` / `minor` / `major`，或选「自定义版本号」直接输入目标版本（如 `2.0.0`、`2.1.0-beta.1`），把所有识别到的版本文件统一升级到新版本。
-- **变更明细直接可见**：确认弹窗和升级结果里逐行列出每个版本文件的「路径: 旧版本 → 新版本」（例如 `package.json: 1.4.0 → 2.0.0`），不只是「更新 N 个文件」。
+- **查看多个工程版本**：列出当前工程中识别到的所有版本文件，每个文件作为一个独立工程分别显示格式与当前版本，不再只显示一个主版本。
+- **勾选升级多个工程**：执行升级时先弹出多选列表勾选要升级的工程（可多选），再选择 `patch` / `minor` / `major`，或选「自定义版本号」直接输入目标版本（如 `2.0.0`、`2.1.0-beta.1`）。`patch` / `minor` / `major` 会按**每个工程各自的当前版本**独立计算新版本；`custom` 则把输入的目标版本写入所有勾选的工程。只有被勾选的工程会被改写。
+- **变更明细直接可见**：确认弹窗和升级结果里逐行列出每个版本文件的「路径: 旧版本 → 新版本」（例如 `package.json: 1.4.0 → 1.5.0`、`Cargo.toml: 0.9.0 → 0.10.0`），不只是「更新 N 个文件」。
 - **右上角工具栏入口**：「升级工程版本」已固定到主工具栏右侧（设置齿轮按钮左侧），点击即可触发；也可通过 Find Action / 快捷键调用。
 
 ## 支持的生态、构建工具与包管理
 
-插件只扫描**项目根目录**（以及 `src-tauri/`）下的固定文件名，按下列顺序识别；**第一个识别到的文件作为主版本来源**，其余识别到的文件统一改成同一个新版本号。
+插件只扫描**项目根目录**（以及 `src-tauri/`）下的固定文件名，按下列顺序识别；**每个识别到的文件视为一个独立工程**，拥有各自的版本，可分别勾选升级，互不强制统一。
 
 | 语言 / 生态 | 构建工具 / 框架 | 对应包管理器 | 识别文件 | 格式 |
 | --- | --- | --- | --- | --- |
@@ -48,8 +48,8 @@
 
 | 命令 ID | 标题 | 能力 | 入口 |
 | --- | --- | --- | --- |
-| `bump-version` | 工程版本升级: 升级工程版本 | 选级别或输入版本 → 查看逐文件变更明细 → 确认 → 批量写回 | 右上角主工具栏按钮（`Ver` 图标）、Find Action、快捷键 |
-| `show-versions` | 工程版本升级: 查看版本文件 | 只读列出识别结果 | Find Action、快捷键 |
+| `bump-version` | 工程版本升级: 升级工程版本 | 勾选要升级的工程（多选）→ 选级别或输入版本 → 查看逐文件变更明细 → 确认 → 写回勾选工程 | 右上角主工具栏按钮（`Ver` 图标）、Find Action、快捷键 |
+| `show-versions` | 工程版本升级: 查看版本文件 | 只读列出各工程识别结果与各自版本 | Find Action、快捷键 |
 
 通过 **Find Action**（`Shift+Shift`）搜索命令标题即可调用，也可在 Keymap 中绑定到快捷键。主工具栏入口由 `plugin.toml` 的 `[[contributes.menus]] menu = "mainToolbar"` 声明，需要 OpenIdea API 1.4 及以上。
 
@@ -97,4 +97,4 @@ dist/plugin.wasm     # 构建产物（build 生成）
 
 ## 设计说明
 
-核心逻辑来自 oh-my-gitty 的 `src-tauri/src/version.rs`，但原本用 `std::fs` 直接读写磁盘；本插件改为通过 IDE 宿主的 `host::invoking_project()` 拿到 `host::Project`，再调用其 `read_file` / `write_file`，因此只操作当前打开工程内的文件，并在清单里声明 `project.read` / `project.write` 能力。弹窗（选择级别、确认）使用宿主的 `host::pick` / `host::confirm`，通知使用 `host::notify`。文案直接为中文，无需额外 `locales/`。
+核心逻辑来自 oh-my-gitty 的 `src-tauri/src/version.rs`，但原本用 `std::fs` 直接读写磁盘；本插件改为通过 IDE 宿主的 `host::invoking_project()` 拿到 `host::Project`，再调用其 `read_file` / `write_file`，因此只操作当前打开工程内的文件，并在清单里声明 `project.read` / `project.write` 能力。弹窗（勾选工程、选择级别、确认）使用宿主的 `host::pick_many` / `host::pick` / `host::confirm`，通知使用 `host::notify`。每个版本文件都携带各自的目标版本：`patch` / `minor` / `major` 由该工程当前版本独立推算，`custom` 使用统一输入的目标版本。文案直接为中文，无需额外 `locales/`。
