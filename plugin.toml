@@ -1,0 +1,25 @@
+id = "kubbo.version-bump"
+name = "工程版本升级"
+version = "0.1.0"
+description = "一键批量升级当前工程中识别到的版本文件（package.json / Cargo.toml / pyproject.toml / pubspec.yaml / tauri.conf.json 等），只替换版本号字面量，保持原有排版。"
+authors = ["kubbo"]
+# Marketplace categories (up to 3): languages, themes, icon-themes, linters,
+# vcs, ai, frameworks, tools, other.
+categories = ["tools"]
+engines.openidea = "^1.3"
+# Built by `openidea-plugin build`.
+wasm = "dist/plugin.wasm"
+
+# 读写工程内的版本文件是本插件的核心功能，故两者都设为必需能力。
+[capabilities]
+required = ["project.read", "project.write"]
+
+[[contributes.commands]]
+id = "bump-version"
+title = "工程版本升级: 升级工程版本"
+category = "工程版本升级"
+
+[[contributes.commands]]
+id = "show-versions"
+title = "工程版本升级: 查看版本文件"
+category = "工程版本升级"
