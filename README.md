@@ -64,4 +64,4 @@ dist/plugin.wasm     # 构建产物（build 生成）
 
 ## 设计说明
 
-核心逻辑来自 oh-my-gitty 的 `src-tauri/src/version.rs`，但原本用 `std::fs` 直接读写磁盘；本插件改为通过 IDE 宿主的 `host::project_read` / `host::project_write`，因此只操作当前打开工程内的文件，并在清单里声明 `project.read` / `project.write` 能力。弹窗（选择级别、确认）使用宿主的 `host::pick` / `host::confirm`，通知使用 `host::notify`。文案直接为中文，无需额外 `locales/`。
+核心逻辑来自 oh-my-gitty 的 `src-tauri/src/version.rs`，但原本用 `std::fs` 直接读写磁盘；本插件改为通过 IDE 宿主的 `host::invoking_project()` 拿到 `host::Project`，再调用其 `read_file` / `write_file`，因此只操作当前打开工程内的文件，并在清单里声明 `project.read` / `project.write` 能力。弹窗（选择级别、确认）使用宿主的 `host::pick` / `host::confirm`，通知使用 `host::notify`。文案直接为中文，无需额外 `locales/`。
