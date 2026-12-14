@@ -53,6 +53,23 @@ rustup target add wasm32-wasip2
 
 构建产物 `dist/plugin.wasm`，本地可在 **Settings › Plugins** 中选择插件目录点 **Reload from disk**；也可 `openidea-plugin pack` 打包成 `.oiplugin` 后用 **Install Plugin from Disk…** 安装。
 
+## 自动打包（GitHub Actions）
+
+`.github/workflows/package.yml` 会在以下情况自动构建并产出 `.oiplugin`：
+
+- 推送到 `main` 分支：构建产物作为 Actions artifact 上传（保留 30 天，可在 Actions 运行页下载）。
+- 推送 `v*` 标签：除上传 artifact 外，还会把 `.oiplugin` 附加/更新到对应 GitHub Release，方便直接安装。
+- 手动触发：在 Actions 页点击 **Run workflow**。
+
+发布新版本示例：
+
+```sh
+git tag v0.1.1
+git push origin v0.1.1
+```
+
+工作流固定使用与 SDK 相同的 OpenIdea CLI 版本（`v0.1.60`），依次执行 `openidea-plugin build` → `openidea-plugin pack .` → `openidea-plugin check`。
+
 ## 项目结构
 
 ```
