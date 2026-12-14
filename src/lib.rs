@@ -31,11 +31,28 @@ struct VersionFile {
     version: String,
 }
 
+#[derive(Clone, Debug)]
+struct FileChange {
+    path: String,
+    old: String,
+    new: String,
+}
+
 #[derive(Debug)]
 struct BumpResult {
     old_version: String,
     new_version: String,
     updated: Vec<String>,
+    changes: Vec<FileChange>,
+}
+
+/// 把变更明细格式化为逐行文本，供确认弹窗和结果通知共用。
+fn format_changes(changes: &[FileChange]) -> String {
+    changes
+        .iter()
+        .map(|c| format!("{}: {} → {}", c.path, c.old, c.new))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 const CANDIDATES: &[(&str, Kind)] = &[
@@ -261,12 +278,29 @@ fn apply_level(
     Ok(format!("{a}.{b}.{c}{suffix}"))
 }
 
+/// 只读预览：逐个文件给出「路径: 旧版本 → 新版本」，用于确认弹窗。
+fn preview_changes<F: Fs>(fs: &F, files: &[VersionFile], target: &str) -> Vec<FileChange> {
+    files
+        .iter()
+        .filter_map(|file| {
+            let content = fs.read(&file.path).ok()?;
+            let (_, _, old) = find_version_span(&content, parse_kind(file.format))?;
+            Some(FileChange {
+                path: file.path.clone(),
+                old,
+                new: target.to_string(),
+            })
+        })
+        .collect()
+}
+
 fn bump<F: Fs>(fs: &F, target: &str) -> Result<BumpResult, Error> {
     let files = detect_version_files(fs);
     let primary = files.first().ok_or("未检测到可识别的版本文件")?.clone();
     parse_version(target).ok_or("目标版本号格式无法识别，请使用 x.y 或 x.y.z")?;
 
     let mut updated = Vec::new();
+    let mut changes = Vec::new();
     for file in &files {
         let content = fs
             .read(&file.path)
@@ -281,13 +315,18 @@ fn bump<F: Fs>(fs: &F, target: &str) -> Result<BumpResult, Error> {
         fs.write(&file.path, &next)
             .map_err(|e| Error::from(format!("写入 {} 失败：{}", file.path, e)))?;
         updated.push(file.path.clone());
-        let _ = old;
+        changes.push(FileChange {
+            path: file.path.clone(),
+            old,
+            new: target.to_string(),
+        });
     }
 
     Ok(BumpResult {
         old_version: primary.version,
         new_version: target.to_string(),
         updated,
+        changes,
     })
 }
 
@@ -399,27 +438,28 @@ impl Main {
         } else {
             preview(&choice)
         };
+        let changes_preview = preview_changes(&fs, &files, &target);
         let body = format!(
-            "将 {} 个版本文件从 {} 升级到 {}：\n{}",
-            files.len(),
+            "即将升级 {} 个版本文件（{} → {}）：\n{}",
+            changes_preview.len(),
             primary.version,
             target,
-            files
-                .iter()
-                .map(|f| f.path.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
+            format_changes(&changes_preview)
         );
+        if changes_preview.is_empty() {
+            return Err("没有可升级的版本文件".into());
+        }
         if !host::confirm("确认升级版本", &body)? {
             return Ok(None);
         }
 
         let result = bump(&fs, &target)?;
         let summary = format!(
-            "版本已升级：{} → {}（更新 {} 个文件）",
+            "版本已升级：{} → {}（更新 {} 个文件）\n{}",
             result.old_version,
             result.new_version,
-            result.updated.len()
+            result.updated.len(),
+            format_changes(&result.changes)
         );
         host::notify(NotificationLevel::Info, "工程版本升级", &summary);
         Ok(Some(summary))
@@ -524,6 +564,20 @@ mod tests {
     }
 
     #[test]
+    fn preview_changes_lists_each_file_old_and_new() {
+        let fs = MemFs::new(&[
+            ("package.json", "{\"version\": \"1.4.0\"}"),
+            ("Cargo.toml", "[package]\nversion = \"0.9.0\"\n"),
+        ]);
+        let files = detect_version_files(&fs);
+        let changes = preview_changes(&fs, &files, "2.0.0");
+        assert_eq!(
+            format_changes(&changes),
+            "package.json: 1.4.0 → 2.0.0\nCargo.toml: 0.9.0 → 2.0.0"
+        );
+    }
+
+    #[test]
     fn bump_command_picks_level_and_updates_project() {
         let host = openidea_plugin::mock::MockHost::install();
         host.add_file("package.json", "{\n  \"version\": \"1.4.0\"\n}\n");
@@ -538,6 +592,11 @@ mod tests {
             .unwrap();
         assert!(out.contains("1.4.0 → 1.5.0"), "summary = {out}");
         assert!(out.contains("更新 2 个文件"), "summary = {out}");
+        assert!(
+            out.contains("package.json: 1.4.0 → 1.5.0"),
+            "summary = {out}"
+        );
+        assert!(out.contains("Cargo.toml: 1.4.0 → 1.5.0"), "summary = {out}");
 
         let project = host::invoking_project().unwrap();
         assert_eq!(
@@ -561,6 +620,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(out.contains("1.4.0 → 2.1.0-beta.1"), "summary = {out}");
+        assert!(
+            out.contains("package.json: 1.4.0 → 2.1.0-beta.1"),
+            "summary = {out}"
+        );
+        assert!(
+            out.contains("Cargo.toml: 1.4.0 → 2.1.0-beta.1"),
+            "summary = {out}"
+        );
 
         let project = host::invoking_project().unwrap();
         assert_eq!(
