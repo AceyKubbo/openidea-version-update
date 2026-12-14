@@ -7,26 +7,39 @@
 - **查看版本文件**：列出当前工程中识别到的版本文件、格式与当前版本。
 - **升级工程版本**：选择 `patch` / `minor` / `major`，把所有识别到的版本文件统一升级到新版本。
 
-识别的文件（按优先级排序，第一个作为「主版本」来源）：
+## 支持的生态、构建工具与包管理
 
-| 文件 | 格式 |
-| --- | --- |
-| `package.json` | JSON |
-| `Cargo.toml` | TOML |
-| `src-tauri/Cargo.toml` | TOML |
-| `pyproject.toml` | TOML |
-| `pubspec.yaml` | YAML |
-| `tauri.conf.json` | JSON |
-| `src-tauri/tauri.conf.json` | JSON |
-| `manifest.json` | JSON |
+插件只扫描**项目根目录**（以及 `src-tauri/`）下的固定文件名，按下列顺序识别；**第一个识别到的文件作为主版本来源**，其余识别到的文件统一改成同一个新版本号。
 
-版本号支持 `major.minor[.patch][suffix]`，至少两段数字；`+42`、`-beta.1` 这类后缀原样保留。升级规则：
+| 语言 / 生态 | 构建工具 / 框架 | 对应包管理器 | 识别文件 | 格式 |
+| --- | --- | --- | --- | --- |
+| JavaScript / TypeScript | npm、yarn、pnpm、Bun 脚本 | npm / yarn / pnpm / Bun（都读取 `package.json`） | `package.json` | JSON |
+| Rust | Cargo | cargo | `Cargo.toml`、`src-tauri/Cargo.toml` | TOML |
+| Python | PEP 621 / Poetry / Hatch / setuptools | pip、Poetry、uv、PDM 等（均以 `pyproject.toml` 为元数据来源） | `pyproject.toml` | TOML |
+| Dart / Flutter | Dart SDK / Flutter | pub（`dart pub` / `flutter pub`） | `pubspec.yaml` | YAML |
+| Tauri 桌面应用 | Tauri CLI + Cargo | cargo 与前端包管理器（由前端栈决定） | `tauri.conf.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` | JSON / TOML |
+| 浏览器扩展（WebExtension） | Chrome / Edge / Firefox 扩展运行时、`web-ext` | 无（扩展清单文件，不由包管理器管理） | `manifest.json` | JSON |
+
+> 注意：上表是“文件被识别并改写”的对应关系，**不会执行** `npm install` / `cargo update` / `flutter pub get` 等命令；锁文件需要由对应包管理器自行刷新。
+
+版本字段的匹配规则：
+
+- **JSON**：匹配字符串值 `"version": "1.2.3"`；跳过 `"manifest_version"` 等非独立键和非字符串值。
+- **TOML**：匹配 `version = "1.2.3"`；跳过注释、`[section]` 行以及 `version_code`、`rust-version` 等相似键；取文件中**第一个**可解析的 `version` 行。
+- **YAML**：匹配 `version: 1.2.3` 或带引号写法；跳过注释和 `version_code` 等相似键。
+
+版本号格式为 `major.minor[.patch][suffix]`，至少两段数字；`+42`、`-beta.1` 这类后缀原样保留。升级规则：
 
 - `major` → `(major+1).0.0`
 - `minor` → `major.(minor+1).0`
 - `patch` → `major.minor.(patch+1)`
 
-JSON 扫描会跳过 `manifest_version` 之类的键；TOML/YAML 扫描会跳过注释、章节名和 `version_code` 之类的键。
+### 暂不支持
+
+- 子目录递归扫描：只认上述固定路径，monorepo 子包 / 嵌套模块不会升级。
+- 锁文件：`package-lock.json`、`yarn.lock`、`pnpm-lock.yaml`、`Cargo.lock`、`poetry.lock`、`pubspec.lock` 等不改，升级源文件后由包管理器重新生成。
+- 其他生态清单：`setup.py` / `setup.cfg`、`requirements.txt`、`Pipfile`、`go.mod`、`pom.xml`、`build.gradle`、`*.gemspec` 等。
+- 特殊版本写法：前导 `v`（`v1.2.3`）、四段数字（`1.2.3.4`）、JSON 数字类型版本值。
 
 ## 命令
 
