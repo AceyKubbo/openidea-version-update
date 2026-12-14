@@ -48,7 +48,7 @@
 
 | 命令 ID | 标题 | 能力 | 入口 |
 | --- | --- | --- | --- |
-| `bump-version` | 工程版本升级: 升级工程版本 | 选级别或输入版本 → 查看逐文件变更明细 → 确认 → 批量写回 | 右上角主工具栏按钮（↑ 图标）、Find Action、快捷键 |
+| `bump-version` | 工程版本升级: 升级工程版本 | 选级别或输入版本 → 查看逐文件变更明细 → 确认 → 批量写回 | 右上角主工具栏按钮（`Ver` 图标）、Find Action、快捷键 |
 | `show-versions` | 工程版本升级: 查看版本文件 | 只读列出识别结果 | Find Action、快捷键 |
 
 通过 **Find Action**（`Shift+Shift`）搜索命令标题即可调用，也可在 Keymap 中绑定到快捷键。主工具栏入口由 `plugin.toml` 的 `[[contributes.menus]] menu = "mainToolbar"` 声明，需要 OpenIdea API 1.4 及以上。

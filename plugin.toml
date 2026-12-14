@@ -1,6 +1,6 @@
 id = "kubbo.version-bump"
 name = "工程版本升级"
-version = "0.4.0"
+version = "0.5.0"
 description = "一键批量升级当前工程中识别到的版本文件（package.json / Cargo.toml / pyproject.toml / pubspec.yaml / tauri.conf.json 等），只替换版本号字面量，保持原有排版。"
 authors = ["kubbo"]
 # Marketplace categories (up to 3): languages, themes, icon-themes, linters,
@@ -18,7 +18,7 @@ required = ["project.read", "project.write"]
 id = "bump-version"
 title = "工程版本升级: 升级工程版本"
 category = "工程版本升级"
-icon = "arrow-up" # 右上角工具栏按钮图标（OpenIdea 内置图标名）
+icon = "ver.svg" # 右上角工具栏按钮图标（Ver 字体图标，随插件打包）
 
 [[contributes.commands]]
 id = "show-versions"
