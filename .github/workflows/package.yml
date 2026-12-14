@@ -44,13 +44,23 @@ jobs:
       - name: Build WASM and run manifest check
         run: openidea-plugin build
 
-      - name: Pack .oiplugin
-        run: openidea-plugin pack .
+      - name: Pack & sign .oiplugin
+        env:
+          OPENIDEA_PUBLISHER_KEY: ${{ secrets.OPENIDEA_PUBLISHER_KEY }}
+        run: |
+          test -n "$OPENIDEA_PUBLISHER_KEY" || {
+            echo "::error::缺少仓库 Secret OPENIDEA_PUBLISHER_KEY，无法签名上架"
+            exit 1
+          }
+          printf '%s' "$OPENIDEA_PUBLISHER_KEY" > "$RUNNER_TEMP/publisher.key"
+          chmod 600 "$RUNNER_TEMP/publisher.key"
+          openidea-plugin pack . --key "$RUNNER_TEMP/publisher.key" --publisher kubbo
 
       - name: Verify package
         run: |
           ls -lh *.oiplugin
           openidea-plugin check
+          shasum -a 256 *.oiplugin
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
