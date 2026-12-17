@@ -1,13 +1,15 @@
 # 工程版本升级（kubbo.version-bump）
 
-一个 OpenIdea 插件：一个工程里可能存在多个包管理文件（如前端 `package.json`、Rust `Cargo.toml`、Python `pyproject.toml`），插件把每个文件视为独立工程，**分别展示各自版本、可勾选部分工程独立升级**。功能移植自 [oh-my-gitty](https://github.com/AceyKubbo/oh-my-gitty) 的「升级版本」能力，只替换版本号字面量，完整保留文件原有排版与后缀。
+一个 OpenIdea 插件：一个工程里可能存在多个包管理文件（如前端 `package.json`、Rust `Cargo.toml`、Python `pyproject.toml`），插件把每个文件视为独立工程，在**可折叠的目录树面板**里分别展示各自版本、勾选后点版本按钮即可升级。功能移植自 [oh-my-gitty](https://github.com/AceyKubbo/oh-my-gitty) 的「升级版本」能力，只替换版本号字面量，完整保留文件原有排版与后缀。
 
 ## 功能
 
-- **查看多个工程版本**：列出当前工程中识别到的所有版本文件，每个文件作为一个独立工程分别显示格式与当前版本，不再只显示一个主版本。
-- **勾选升级多个工程**：执行升级时先弹出多选列表勾选要升级的工程（可多选），再选择 `patch` / `minor` / `major`，或选「自定义版本号」直接输入目标版本（如 `2.0.0`、`2.1.0-beta.1`）。`patch` / `minor` / `major` 会按**每个工程各自的当前版本**独立计算新版本；`custom` 则把输入的目标版本写入所有勾选的工程。只有被勾选的工程会被改写。
-- **变更明细直接可见**：确认弹窗和升级结果里逐行列出每个版本文件的「路径: 旧版本 → 新版本」（例如 `package.json: 1.4.0 → 1.5.0`、`Cargo.toml: 0.9.0 → 0.10.0`），不只是「更新 N 个文件」。
-- **右上角工具栏入口**：「升级工程版本」已固定到主工具栏右侧（设置齿轮按钮左侧），点击即可触发；也可通过 Find Action / 快捷键调用。
+- **可折叠目录树**：点击工具栏「Ver」按钮直接打开右侧「工程版本」面板，按目录分组展示识别到的所有版本文件（`工程根目录`、`src-tauri` 等），点目录可展开/折叠，默认全部展开、全部勾选。目录节点直接显示「已勾选 x/N · N 个工程」，折叠时也能看到勾选情况；文件节点只显示文件名（如 `Cargo.toml`），详情里附带 `v版本号 · 格式 · 勾选状态`，勾选状态用 `check` / `text` 图标区分。
+- **点选即勾选，无需二次确认**：点文件条目切换单个工程的勾选，点目录条目切换该目录下全部工程；工具栏有「全选 / 清空 / 展开全部 / 折叠全部」。勾选后直接点 `修订 +1` / `次版本 +1` / `主版本 +1` / `自定义…` 按钮即写入，**不再需要「选择 → 再确认」的多步弹窗**。`patch` / `minor` / `major` 按每个工程各自的当前版本独立计算；`custom` 把输入的目标版本（如 `2.0.0`、`2.1.0-beta.1`）写入所有勾选工程。只有被勾选的工程会被改写。
+- **状态栏一眼看清**：底部实时显示「已勾选 x/N 个工程 · M 个目录 · 点版本按钮直接升级，无需二次确认」，操作提示和操作结果都留在同一面板里。
+- **变更明细直接可见**：升级完成后的通知里逐行列出每个版本文件的「路径: 旧版本 → 新版本」（例如 `package.json: 1.4.0 → 1.5.0`、`Cargo.toml: 0.9.0 → 0.10.0`）。
+- **自动打 git 标签**：升级成功后，为每个变更文件在其**所属目录的 git 仓库**创建标签 `v<新版本号>`（如 `v1.5.0`）。按文件精确定位所属仓库（支持 `src-tauri/` 这类嵌套仓库），同一仓库同一版本只打一次；该文件所在目录没有 git、项目处于受限模式、`git tag` 失败或缺少 `process:git` 能力时，只在结果通知里说明原因，不中断版本文件升级。创建标签只在本机执行 `git tag`，不会自动 `git push`。
+- **右上角工具栏入口**：「升级工程版本」已固定到主工具栏右侧（设置齿轮按钮左侧），点击即可打开面板；也可通过 Find Action / 快捷键调用。
 
 ## 支持的生态、构建工具与包管理
 
@@ -48,10 +50,10 @@
 
 | 命令 ID | 标题 | 能力 | 入口 |
 | --- | --- | --- | --- |
-| `bump-version` | 工程版本升级: 升级工程版本 | 勾选要升级的工程（多选）→ 选级别或输入版本 → 查看逐文件变更明细 → 确认 → 写回勾选工程 | 右上角主工具栏按钮（`Ver` 图标）、Find Action、快捷键 |
-| `show-versions` | 工程版本升级: 查看版本文件 | 只读列出各工程识别结果与各自版本 | Find Action、快捷键 |
+| `bump-version` | 工程版本升级: 升级工程版本 | 打开「工程版本」面板：折叠目录 → 勾选工程 → 点版本按钮直接写回勾选工程；支持全选 / 清空 / 展开全部 / 折叠全部 | 右上角主工具栏按钮（`Ver` 图标）、Find Action、快捷键 |
+| `show-versions` | 工程版本升级: 查看版本文件 | 同样打开「工程版本」面板（只读浏览时只展开不点升级按钮即可） | Find Action、快捷键 |
 
-通过 **Find Action**（`Shift+Shift`）搜索命令标题即可调用，也可在 Keymap 中绑定到快捷键。主工具栏入口由 `plugin.toml` 的 `[[contributes.menus]] menu = "mainToolbar"` 声明，需要 OpenIdea API 1.4 及以上。
+通过 **Find Action**（`Shift+Shift`）搜索命令标题即可调用，也可在 Keymap 中绑定到快捷键。主工具栏入口由 `plugin.toml` 的 `[[contributes.menus]] menu = "mainToolbar"` 声明；由于需要展示 `process:git` 等高风险能力的说明，最低 IDE 版本为 `^1.19`。
 
 ## 构建与测试
 
@@ -84,7 +86,7 @@ git tag v0.1.1
 git push origin v0.1.1
 ```
 
-工作流固定使用与 SDK 相同的 OpenIdea CLI 版本（`v0.1.60`），依次执行 `openidea-plugin build` → `openidea-plugin pack .` → `openidea-plugin check`。
+工作流固定使用与 SDK 相同的 OpenIdea CLI 版本（`v0.1.60`），依次执行 `openidea-plugin build` → `openidea-plugin pack . --key … --publisher kubbo`（用 `OPENIDEA_PUBLISHER_KEY` Secret 签名）→ `openidea-plugin check`，最后对产出包计算 sha256，供插件市场注册表校验。
 
 ## 项目结构
 
@@ -97,4 +99,4 @@ dist/plugin.wasm     # 构建产物（build 生成）
 
 ## 设计说明
 
-核心逻辑来自 oh-my-gitty 的 `src-tauri/src/version.rs`，但原本用 `std::fs` 直接读写磁盘；本插件改为通过 IDE 宿主的 `host::invoking_project()` 拿到 `host::Project`，再调用其 `read_file` / `write_file`，因此只操作当前打开工程内的文件，并在清单里声明 `project.read` / `project.write` 能力。弹窗（勾选工程、选择级别、确认）使用宿主的 `host::pick_many` / `host::pick` / `host::confirm`，通知使用 `host::notify`。每个版本文件都携带各自的目标版本：`patch` / `minor` / `major` 由该工程当前版本独立推算，`custom` 使用统一输入的目标版本。文案直接为中文，无需额外 `locales/`。
+核心逻辑来自 oh-my-gitty 的 `src-tauri/src/version.rs`，但原本用 `std::fs` 直接读写磁盘；本插件改为通过 IDE 宿主的 `Invocation::project()` 拿到 `host::Project`，再调用其 `read_file` / `write_file`，因此只操作当前打开工程内的文件，并在清单里声明 `project.read` / `project.write` 能力。交互由 `views::Views` 实现：`render` 生成按目录分组的 `Body::Tree`（`Expand` / `Collapse` 控制展开），`handle` 处理 `Select` / `Activate`（切换勾选）和工具栏 `Button`（升级）；命令只调 `host::reveal_view` 打开面板，升级按钮直接写文件并 `host::notify`，没有 `pick` / `confirm` 二次弹窗。自定义版本仍用 `host::input`。每个版本文件都携带各自的目标版本：`patch` / `minor` / `major` 由该工程当前版本独立推算，`custom` 使用统一输入的目标版本。升级写回成功后，对每个变更文件调用 `Invocation::project().vcs_repository_at(path)` 精确定位它所属的（可能嵌套的）git 仓库，再用 `project.run_process("git", ["-C", repo.root, "tag", "v<新版本>"], None)` 创建标签；按 `(仓库根, 标签)` 去重。定位失败、无仓库或 git 返回非 0 只写入结果通知，不回滚版本文件。清单声明 `vcs.read`（定位仓库）与 `process:git`（运行 git）能力，后者为高风险能力，安装/升级时会提示重新授权。文案直接为中文，无需额外 `locales/`。

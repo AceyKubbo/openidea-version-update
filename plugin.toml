@@ -1,24 +1,32 @@
 id = "kubbo.version-bump"
 name = "工程版本升级"
-version = "0.6.0"
-description = "分别展示并勾选升级工程内多个包管理文件（package.json / Cargo.toml / pyproject.toml / pubspec.yaml / tauri.conf.json 等）的版本，只替换版本号字面量，保持原有排版。"
+version = "0.7.0"
+description = "在可折叠目录中分别展示工程内多个包管理文件（package.json / Cargo.toml / pyproject.toml / pubspec.yaml / tauri.conf.json 等）的版本，勾选工程后点版本按钮即可升级，只替换版本号字面量，保持原有排版。"
 authors = ["kubbo"]
 # Marketplace categories (up to 3): languages, themes, icon-themes, linters,
 # vcs, ai, frameworks, tools, other.
 categories = ["tools"]
-engines.openidea = "^1.4"
+engines.openidea = "^1.19"
 # Built by `openidea-plugin build`.
 wasm = "dist/plugin.wasm"
+# 工具栏命令或打开版本视图时加载插件。
+activation = ["on-command:*", "on-view:versions"]
 
-# 读写工程内的版本文件是本插件的核心功能，故两者都设为必需能力。
+# 读写版本文件是核心功能；升级后按文件所属 git 仓库打标签需要读仓库信息并运行 git。
 [capabilities]
-required = ["project.read", "project.write"]
+required = ["project.read", "project.write", "vcs.read", "process:git"]
+
+[capabilities.reasons]
+"project.read" = "读取工程内的版本文件（package.json / Cargo.toml 等）。"
+"project.write" = "把升级后的版本号写回版本文件。"
+"vcs.read" = "定位每个版本文件所属的 git 仓库，决定标签打在哪里。"
+"process:git" = "在对应 git 仓库创建 v<版本号> 标签。"
 
 [[contributes.commands]]
 id = "bump-version"
 title = "工程版本升级: 升级工程版本"
 category = "工程版本升级"
-icon = "ver.svg" # 右上角工具栏按钮图标（Ver 字体图标，随插件打包）
+icon = "ver.svg" # 右上角工具栏按钮图标（Ver 文字，fill=currentColor 自动跟随明暗主题，随插件打包）
 
 [[contributes.commands]]
 id = "show-versions"
@@ -29,3 +37,10 @@ category = "工程版本升级"
 [[contributes.menus]]
 menu = "mainToolbar"
 command = "bump-version"
+
+# 版本面板：按目录折叠展示各工程（包管理文件），勾选后点版本按钮直接升级。
+[[contributes.views]]
+id = "versions"
+title = "工程版本"
+icon = "plugin"
+location = "right"

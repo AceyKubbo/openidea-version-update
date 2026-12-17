@@ -1,3 +1,3 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
-  <text x="8" y="10.8" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="7.5" font-weight="700" letter-spacing="-0.35">Ver</text>
+  <text x="8" y="10.8" text-anchor="middle" fill="currentColor" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="7.5" font-weight="700" letter-spacing="-0.35">Ver</text>
 </svg>

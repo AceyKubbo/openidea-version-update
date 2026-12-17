@@ -3,9 +3,15 @@
 //! 核心逻辑移植自 oh-my-gitty 的 `src-tauri/src/version.rs`，
 //! 把 std::fs 换成 IDE 宿主提供的项目文件读写能力（project.read / project.write）。
 
+use std::collections::BTreeSet;
+
 use openidea_plugin::{
-    Error, Invocation, NotificationLevel, PickItem, Plugin, host, register_plugin,
+    Error, Invocation, NotificationLevel, Plugin, host, register_plugin,
+    views::{Body, Button, TreeItem, View, ViewEvent, Viewport, Views},
 };
+
+/// 工具窗口 id，需在 plugin.toml 的 `[[contributes.views]]` 中声明。
+const VIEW_ID: &str = "versions";
 
 #[derive(Clone, Copy, Debug)]
 enum Kind {
@@ -270,8 +276,8 @@ fn apply_level(
     Ok(format!("{a}.{b}.{c}{suffix}"))
 }
 
-/// 按每个文件各自的目标版本预览变更（只读），用于确认弹窗。
-/// `targets` 的每项为 (路径, 格式, 目标版本)。
+/// 按每个文件各自的目标版本预览变更（只读）。`targets` 的每项为 (路径, 格式, 目标版本)。
+#[cfg(test)]
 fn build_changes<F: Fs>(fs: &F, targets: &[(&str, &str, &str)]) -> Vec<FileChange> {
     targets
         .iter()
@@ -312,6 +318,84 @@ fn apply_targets<F: Fs>(fs: &F, targets: &[(&str, &str, &str)]) -> Result<Vec<Fi
     Ok(changes)
 }
 
+/// 升级成功后，为变更文件在其所属的 git 仓库创建 `v<版本号>` 标签。
+///
+/// 逐个文件用 `vcs_repository_at` 定位它所在目录对应的（可能是嵌套的）git 仓库，
+/// 再在该仓库执行 `git -C <repo root> tag v<新版本>`。同一仓库同一版本只打一次，
+/// 避免自定义版本应用到同仓库多个文件时重复建标签。没有仓库、受限模式或 git 失败
+/// 都只记录到结果文本，不中断版本文件的升级。
+fn tag_upgraded_files(project: &host::Project, changes: &[FileChange]) -> String {
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut tagged: Vec<String> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+
+    for change in changes {
+        let tag = format!("v{}", change.new);
+        let repo = match project.vcs_repository_at(&change.path) {
+            Ok(Some(repo)) => repo,
+            Ok(None) => {
+                skipped.push(format!("{}：所在目录不在 git 仓库中", change.path));
+                continue;
+            }
+            Err(e) => {
+                skipped.push(format!("{}：无法定位 git 仓库（{e}）", change.path));
+                continue;
+            }
+        };
+        if !seen.insert((repo.root.clone(), tag.clone())) {
+            continue;
+        }
+        let args = vec![
+            "-C".to_string(),
+            repo.root.clone(),
+            "tag".to_string(),
+            tag.clone(),
+        ];
+        match project.run_process("git", &args, None) {
+            Ok(out) if out.status.unwrap_or(-1) == 0 => {
+                tagged.push(format!("{}：{tag}", change.path));
+            }
+            Ok(out) => {
+                let msg = if out.stderr.trim().is_empty() {
+                    out.stdout.trim()
+                } else {
+                    out.stderr.trim()
+                };
+                let why = if msg.is_empty() {
+                    "git 返回失败".to_string()
+                } else {
+                    msg.to_string()
+                };
+                failed.push(format!("{}：{tag}（{why}）", change.path));
+            }
+            Err(e) => failed.push(format!("{}：{tag}（{e}）", change.path)),
+        }
+    }
+
+    let mut parts = Vec::new();
+    if !tagged.is_empty() {
+        parts.push(format!("已打标签：\n{}", tagged.join("\n")));
+    }
+    if !skipped.is_empty() {
+        parts.push(format!("未打标签：\n{}", skipped.join("\n")));
+    }
+    if !failed.is_empty() {
+        parts.push(format!("打标签失败：\n{}", failed.join("\n")));
+    }
+    parts.join("\n\n")
+}
+
+/// 升级通知正文：先列逐文件版本变更，再附 git 标签结果。
+fn upgrade_report(changes: &[FileChange], tags: &str) -> String {
+    let mut body = format!("版本已升级：\n{}", format_changes(changes));
+    if !tags.is_empty() {
+        body.push_str("\n\nGit 标签：\n");
+        body.push_str(tags);
+    }
+    body
+}
+
 fn parse_kind(format: &str) -> Kind {
     match format {
         "toml" => Kind::Toml,
@@ -320,184 +404,268 @@ fn parse_kind(format: &str) -> Kind {
     }
 }
 
+/// 折叠树中一个目录节点的 key。根目录下的文件归入 `dir:.`。
+fn dir_key(path: &str) -> String {
+    match path.rsplit_once(['/', '\\']) {
+        Some((dir, _)) => format!("dir:{dir}"),
+        None => "dir:.".to_string(),
+    }
+}
+
+fn dir_label(key: &str) -> &str {
+    let dir = key.strip_prefix("dir:").unwrap_or(key);
+    if dir == "." {
+        "工程根目录"
+    } else {
+        dir
+    }
+}
+
 #[derive(Default)]
-pub struct Main;
+pub struct Main {
+    /// 折叠树中展开的目录 key。
+    expanded: BTreeSet<String>,
+    /// 勾选的工程 key（包管理文件路径）。
+    selected: BTreeSet<String>,
+    /// 是否已在本次会话按检测到的文件初始化过勾选/展开状态。
+    initialized: bool,
+}
 
 impl Plugin for Main {
     fn run_command(
         &mut self,
         id: &str,
-        _ctx: &Invocation,
+        ctx: &Invocation,
         _arg: Option<&str>,
     ) -> Result<Option<String>, Error> {
         match id {
-            "bump-version" => self.bump_version(),
-            "show-versions" => self.show_versions(),
+            // 两个入口都直接打开版本面板：可折叠目录 + 点选工程 + 点按钮即升级，
+            // 不再需要「选择 → 再确认」的多步弹窗。
+            "bump-version" | "show-versions" => {
+                ctx.project().ok_or_else(|| Error::from("当前没有打开的项目"))?;
+                host::reveal_view(VIEW_ID)?;
+                Ok(None)
+            }
             _ => Err(format!("未知命令: {id}").into()),
         }
     }
 }
 
 impl Main {
-    fn project(&self) -> Result<host::Project, Error> {
-        host::invoking_project().ok_or_else(|| Error::from("当前没有打开的项目"))
+    fn files(&self, ctx: &Invocation) -> Result<(host::Project, Vec<VersionFile>), Error> {
+        let project = ctx.project().ok_or_else(|| Error::from("当前没有打开的项目"))?;
+        let files = {
+            let fs = HostFs { project: &project };
+            detect_version_files(&fs)
+        };
+        Ok((project, files))
     }
 
-    /// 列出识别到的版本文件（只读）。每个包管理文件视为一个独立工程，分别展示其版本。
-    fn show_versions(&self) -> Result<Option<String>, Error> {
-        let project = self.project()?;
-        let fs = HostFs { project: &project };
-        let files = detect_version_files(&fs);
-        if files.is_empty() {
-            host::notify(
-                NotificationLevel::Warning,
-                "工程版本升级",
-                "未检测到可识别的版本文件。",
-            );
-            return Ok(Some("未检测到可识别的版本文件".into()));
+    /// 把当前勾选的工程按各自版本升级 `level`；custom 由调用方另行处理。
+    fn upgrade_selected<F: Fs>(
+        &self,
+        fs: &F,
+        files: &[VersionFile],
+        level: &str,
+    ) -> Result<Vec<FileChange>, Error> {
+        let mut owned = Vec::new();
+        for f in files.iter().filter(|f| self.selected.contains(&f.path)) {
+            let (a, b, c, s) = parse_version(&f.version).ok_or("版本号格式无法识别")?;
+            owned.push((f.path.clone(), f.format.to_string(), apply_level(a, b, c, &s, level)?));
         }
-        let mut lines = Vec::with_capacity(files.len() + 1);
-        lines.push(format!(
-            "检测到 {} 个工程（包管理文件），可分别升级：",
-            files.len()
-        ));
-        for (i, f) in files.iter().enumerate() {
-            lines.push(format!(
-                "{}. {} ({})  当前版本 {}",
-                i + 1,
-                f.path,
-                f.format,
-                f.version
-            ));
-        }
-        let body = lines.join("\n");
-        host::notify(NotificationLevel::Info, "工程版本升级", &body);
-        Ok(Some(body))
-    }
-
-    /// 每个包管理文件视为一个独立工程：先勾选要升级的工程，再按各自版本升级。
-    fn bump_version(&self) -> Result<Option<String>, Error> {
-        let project = self.project()?;
-        let fs = HostFs { project: &project };
-        let files = detect_version_files(&fs);
-        if files.is_empty() {
-            host::notify(
-                NotificationLevel::Warning,
-                "工程版本升级",
-                "未检测到可识别的版本文件。",
-            );
-            return Err("未检测到可识别的版本文件".into());
-        }
-
-        // 1. 让用户勾选要升级的工程（每个包管理文件 = 一个工程）。
-        let project_items: Vec<PickItem> = files
+        let refs: Vec<(&str, &str, &str)> = owned
             .iter()
-            .map(|f| {
-                PickItem::new(&f.path, &f.path)
-                    .description(&format!("当前版本 {} · {}", f.version, f.format))
-            })
+            .map(|(p, f, t)| (p.as_str(), f.as_str(), t.as_str()))
             .collect();
-        let Some(selected) = host::pick_many("选择要升级的工程（包管理文件）", &project_items)?
-        else {
-            return Ok(None);
-        };
-        if selected.is_empty() {
-            return Ok(None);
-        }
-        let chosen: Vec<&VersionFile> = files
-            .iter()
-            .filter(|f| selected.iter().any(|s| s == &f.path))
-            .collect();
-        if chosen.is_empty() {
-            return Ok(None);
-        }
-
-        // 2. 选择升级级别。patch/minor/major 时每个工程按自身版本计算；
-        //    custom 时所有选中工程统一设为手动输入的目标版本。
-        let sample = chosen[0];
-        let (major, minor, patch, suffix) =
-            parse_version(&sample.version).ok_or("版本号格式无法识别")?;
-        let preview = |level: &str| {
-            apply_level(major, minor, patch, &suffix, level)
-                .unwrap_or_else(|_| sample.version.clone())
-        };
-        let level_items = [
-            PickItem::new("patch", "修订版本 (Patch)").description(&format!(
-                "示例 {} → {}；每个工程按自身版本 +patch",
-                sample.version,
-                preview("patch")
-            )),
-            PickItem::new("minor", "次版本 (Minor)").description(&format!(
-                "示例 {} → {}；每个工程按自身版本 +minor",
-                sample.version,
-                preview("minor")
-            )),
-            PickItem::new("major", "主版本 (Major)").description(&format!(
-                "示例 {} → {}；每个工程按自身版本 +major",
-                sample.version,
-                preview("major")
-            )),
-            PickItem::new("custom", "自定义版本号 (Custom)")
-                .description("所有选中工程统一设为手动输入的目标版本"),
-        ];
-        let Some(level) = host::pick("选择升级级别", &level_items)? else {
-            return Ok(None);
-        };
-
-        // 3. 计算每个选中工程各自的目标版本。
-        let targets: Vec<(&str, &str, String)> = if level == "custom" {
-            let Some(input) = host::input("输入目标版本号（如 2.0.0）", Some(&sample.version))?
-            else {
-                return Ok(None);
-            };
-            let trimmed = input.trim();
-            if parse_version(trimmed).is_none() {
-                return Err("目标版本号格式无法识别，请使用 x.y 或 x.y.z".into());
-            }
-            chosen
-                .iter()
-                .map(|f| (f.path.as_str(), f.format, trimmed.to_string()))
-                .collect()
-        } else {
-            let mut out = Vec::with_capacity(chosen.len());
-            for f in &chosen {
-                let (a, b, c, s) = parse_version(&f.version).ok_or("版本号格式无法识别")?;
-                out.push((f.path.as_str(), f.format, apply_level(a, b, c, &s, &level)?));
-            }
-            out
-        };
-        let target_refs: Vec<(&str, &str, &str)> = targets
-            .iter()
-            .map(|(path, format, target)| (*path, *format, target.as_str()))
-            .collect();
-
-        // 4. 预览每个工程的变更并确认。
-        let changes_preview = build_changes(&fs, &target_refs);
-        if changes_preview.is_empty() {
-            return Err("没有可升级的版本文件".into());
-        }
-        let body = format!(
-            "即将升级 {} 个工程（包管理文件）：\n{}",
-            changes_preview.len(),
-            format_changes(&changes_preview)
-        );
-        if !host::confirm("确认升级版本", &body)? {
-            return Ok(None);
-        }
-
-        // 5. 只写入选中的工程。
-        let changes = apply_targets(&fs, &target_refs)?;
-        let summary = format!(
-            "版本已升级（更新 {} 个工程/文件）：\n{}",
-            changes.len(),
-            format_changes(&changes)
-        );
-        host::notify(NotificationLevel::Info, "工程版本升级", &summary);
-        Ok(Some(summary))
+        apply_targets(fs, &refs)
     }
 }
 
-register_plugin!(Main);
+impl Views for Main {
+    fn render(
+        &mut self,
+        view: &str,
+        _viewport: Option<Viewport>,
+        ctx: &Invocation,
+    ) -> Result<View, Error> {
+        if view != VIEW_ID {
+            return Err(Error::NotFound(view.into()));
+        }
+        let (_project, files) = self.files(ctx)?;
+
+        // 首次渲染时默认全选、全展开：打开文件就能看到所有工程，直接点升级按钮即可。
+        if !self.initialized {
+            self.expanded = files.iter().map(|f| dir_key(&f.path)).collect();
+            self.selected = files.iter().map(|f| f.path.clone()).collect();
+            self.initialized = true;
+        }
+
+        if files.is_empty() {
+            return Ok(View::message("未检测到可识别的版本文件（package.json / Cargo.toml / pyproject.toml 等）"));
+        }
+
+        // 按目录分组，保持 CANDIDATES 的既有顺序。
+        let mut dirs: Vec<String> = Vec::new();
+        for f in &files {
+            let key = dir_key(&f.path);
+            if !dirs.contains(&key) {
+                dirs.push(key);
+            }
+        }
+        let dir_count = dirs.len();
+        let mut items = Vec::new();
+        for key in dirs {
+            let children: Vec<&VersionFile> =
+                files.iter().filter(|f| dir_key(&f.path) == key).collect();
+            let open = self.expanded.contains(&key);
+            let checked = children
+                .iter()
+                .filter(|f| self.selected.contains(&f.path))
+                .count();
+            items.push(
+                TreeItem::new(&key, dir_label(&key))
+                    .icon("folder")
+                    .detail(&format!(
+                        "已勾选 {}/{} · {} 个工程",
+                        checked,
+                        children.len(),
+                        children.len()
+                    ))
+                    .expandable(open),
+            );
+            if open {
+                for f in children {
+                    let on = self.selected.contains(&f.path);
+                    let name = f.path.rsplit(['/', '\\']).next().unwrap_or(&f.path);
+                    items.push(
+                        TreeItem::new(&f.path, name)
+                            .parent(&key)
+                            .icon(if on { "check" } else { "text" })
+                            .detail(&format!(
+                                "v{} · {} · {}",
+                                f.version,
+                                f.format.to_uppercase(),
+                                if on { "已勾选" } else { "未勾选" }
+                            )),
+                    );
+                }
+            }
+        }
+
+        let chosen = files
+            .iter()
+            .filter(|f| self.selected.contains(&f.path))
+            .count();
+        Ok(View::new(Body::Tree(items))
+            .button(Button::new("select-all", "全选").icon("check").enabled(chosen < files.len()))
+            .button(Button::new("clear", "清空").icon("remove").enabled(chosen > 0))
+            .button(Button::new("expand-all", "展开全部").icon("folder").enabled(self.expanded.len() < dir_count))
+            .button(Button::new("collapse-all", "折叠全部").icon("collapse-all").enabled(!self.expanded.is_empty()))
+            .button(Button::new("patch", "修订 +1").icon("plus").enabled(chosen > 0))
+            .button(Button::new("minor", "次版本 +1").icon("plus").enabled(chosen > 0))
+            .button(Button::new("major", "主版本 +1").icon("plus").enabled(chosen > 0))
+            .button(Button::new("custom", "自定义…").icon("settings").enabled(chosen > 0))
+            .status(&format!(
+                "已勾选 {chosen}/{} 个工程 · {} 个目录 · 点版本按钮直接升级，无需二次确认",
+                files.len(),
+                dir_count
+            )))
+    }
+
+    fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
+        if view != VIEW_ID {
+            return Ok(());
+        }
+        let (project, files) = self.files(ctx)?;
+        let fs = HostFs { project: &project };
+
+        match event {
+            ViewEvent::Expand(key) => {
+                self.expanded.insert(key);
+            }
+            ViewEvent::Collapse(key) => {
+                self.expanded.remove(&key);
+            }
+            ViewEvent::Select(key) | ViewEvent::Activate(key) => {
+                if files.iter().any(|f| f.path == key) {
+                    // 点文件条目：切换单个工程的勾选。
+                    if !self.selected.remove(&key) {
+                        self.selected.insert(key);
+                    }
+                } else if key.starts_with("dir:") {
+                    // 点目录条目：切换该目录下全部工程。
+                    let paths: Vec<String> = files
+                        .iter()
+                        .filter(|f| dir_key(&f.path) == key)
+                        .map(|f| f.path.clone())
+                        .collect();
+                    let all_on = paths.iter().all(|p| self.selected.contains(p));
+                    for p in paths {
+                        if all_on {
+                            self.selected.remove(&p);
+                        } else {
+                            self.selected.insert(p);
+                        }
+                    }
+                }
+            }
+            ViewEvent::Button(b) => match b.as_str() {
+                "select-all" => {
+                    self.selected = files.iter().map(|f| f.path.clone()).collect();
+                }
+                "clear" => self.selected.clear(),
+                "expand-all" => {
+                    self.expanded = files.iter().map(|f| dir_key(&f.path)).collect();
+                }
+                "collapse-all" => self.expanded.clear(),
+                "patch" | "minor" | "major" => {
+                    let changes = self.upgrade_selected(&fs, &files, &b)?;
+                    if !changes.is_empty() {
+                        let tags = tag_upgraded_files(&project, &changes);
+                        host::notify(
+                            NotificationLevel::Info,
+                            "工程版本升级",
+                            &upgrade_report(&changes, &tags),
+                        );
+                    }
+                }
+                "custom" => {
+                    let Some(input) = host::input("输入目标版本号（如 2.0.0）", None)? else {
+                        return Ok(());
+                    };
+                    let target = input.trim();
+                    if parse_version(target).is_none() {
+                        return Err("目标版本号格式无法识别，请使用 x.y 或 x.y.z".into());
+                    }
+                    let owned: Vec<(String, String, String)> = files
+                        .iter()
+                        .filter(|f| self.selected.contains(&f.path))
+                        .map(|f| (f.path.clone(), f.format.to_string(), target.to_string()))
+                        .collect();
+                    let refs: Vec<(&str, &str, &str)> = owned
+                        .iter()
+                        .map(|(p, f, t)| (p.as_str(), f.as_str(), t.as_str()))
+                        .collect();
+                    let changes = apply_targets(&fs, &refs)?;
+                    if !changes.is_empty() {
+                        let tags = tag_upgraded_files(&project, &changes);
+                        host::notify(
+                            NotificationLevel::Info,
+                            "工程版本升级",
+                            &upgrade_report(&changes, &tags),
+                        );
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        host::refresh_view(view);
+        Ok(())
+    }
+}
+
+register_plugin!(Main, views);
 
 #[cfg(test)]
 mod tests {
@@ -616,83 +784,20 @@ mod tests {
     }
 
     #[test]
-    fn bump_command_picks_level_and_updates_project() {
-        let host = openidea_plugin::mock::MockHost::install();
-        host.add_file("package.json", "{\n  \"version\": \"1.4.0\"\n}\n");
-        host.add_file("Cargo.toml", "[package]\nversion = \"1.4.0\"\n");
-        host.answer_next_prompt(Some(&["package.json", "Cargo.toml"])); // pick_many 勾选工程
-        host.answer_next_prompt(Some(&["minor"])); // pick 选择次版本
-        host.answer_next_prompt(Some(&[])); // confirm 任意 Some 视为确认
-
-        let mut plugin = Main;
-        let out = plugin
-            .run_command("bump-version", &host.invocation(), None)
-            .unwrap()
-            .unwrap();
-        assert!(out.contains("1.4.0 → 1.5.0"), "summary = {out}");
-        assert!(out.contains("更新 2 个工程/文件"), "summary = {out}");
-        assert!(
-            out.contains("package.json: 1.4.0 → 1.5.0"),
-            "summary = {out}"
-        );
-        assert!(out.contains("Cargo.toml: 1.4.0 → 1.5.0"), "summary = {out}");
-
-        let project = host::invoking_project().unwrap();
-        assert_eq!(
-            project.read_file("package.json").unwrap(),
-            "{\n  \"version\": \"1.5.0\"\n}\n"
-        );
-    }
-
-    #[test]
-    fn bump_command_accepts_custom_version() {
-        let host = openidea_plugin::mock::MockHost::install();
-        host.add_file("package.json", "{\n  \"version\": \"1.4.0\"\n}\n");
-        host.add_file("Cargo.toml", "[package]\nversion = \"1.4.0\"\n");
-        host.answer_next_prompt(Some(&["package.json", "Cargo.toml"])); // pick_many 勾选工程
-        host.answer_next_prompt(Some(&["custom"])); // pick 自定义版本号
-        host.answer_next_prompt(Some(&["2.1.0-beta.1"])); // input 目标版本
-        host.answer_next_prompt(Some(&[])); // confirm
-
-        let mut plugin = Main;
-        let out = plugin
-            .run_command("bump-version", &host.invocation(), None)
-            .unwrap()
-            .unwrap();
-        assert!(out.contains("1.4.0 → 2.1.0-beta.1"), "summary = {out}");
-        assert!(
-            out.contains("package.json: 1.4.0 → 2.1.0-beta.1"),
-            "summary = {out}"
-        );
-        assert!(
-            out.contains("Cargo.toml: 1.4.0 → 2.1.0-beta.1"),
-            "summary = {out}"
-        );
-
-        let project = host::invoking_project().unwrap();
-        assert_eq!(
-            project.read_file("package.json").unwrap(),
-            "{\n  \"version\": \"2.1.0-beta.1\"\n}\n"
-        );
-        assert_eq!(
-            project.read_file("Cargo.toml").unwrap(),
-            "[package]\nversion = \"2.1.0-beta.1\"\n"
-        );
-    }
-
-    #[test]
-    fn bump_command_rejects_invalid_custom_version() {
+    fn commands_open_versions_view_without_prompts() {
         let host = openidea_plugin::mock::MockHost::install();
         host.add_file("package.json", "{\"version\": \"1.4.0\"}");
-        host.answer_next_prompt(Some(&["package.json"])); // pick_many 勾选工程
-        host.answer_next_prompt(Some(&["custom"]));
-        host.answer_next_prompt(Some(&["v2"]));
+        let mut plugin = Main::default();
 
-        let mut plugin = Main;
-        let err = plugin
+        let out = plugin
             .run_command("bump-version", &host.invocation(), None)
-            .unwrap_err();
-        assert!(err.to_string().contains("目标版本号格式无法识别"), "{err}");
+            .unwrap();
+        assert!(out.is_none(), "打开面板不应返回结果文本");
+        let out = plugin
+            .run_command("show-versions", &host.invocation(), None)
+            .unwrap();
+        assert!(out.is_none());
+        assert_eq!(host.revealed_views(), ["versions", "versions"]);
         assert_eq!(
             host::invoking_project()
                 .unwrap()
@@ -703,73 +808,153 @@ mod tests {
     }
 
     #[test]
-    fn show_versions_lists_each_project_without_primary() {
+    fn render_groups_files_by_directory_and_checks_all() {
         let host = openidea_plugin::mock::MockHost::install();
         host.add_file("package.json", "{\"version\": \"9.8.7\"}");
         host.add_file("Cargo.toml", "[package]\nversion = \"0.9.0\"\n");
-        let mut plugin = Main;
-        let out = plugin
-            .run_command("show-versions", &host.invocation(), None)
-            .unwrap()
+        host.add_file("src-tauri/Cargo.toml", "[package]\nversion = \"1.2.3\"\n");
+        let mut plugin = Main::default();
+
+        let view = plugin
+            .render(VIEW_ID, None, &host.invocation())
             .unwrap();
-        assert!(out.contains("检测到 2 个工程"), "out = {out}");
-        assert!(out.contains("package.json"), "out = {out}");
-        assert!(out.contains("9.8.7"), "out = {out}");
-        assert!(out.contains("Cargo.toml"), "out = {out}");
-        assert!(out.contains("0.9.0"), "out = {out}");
-        assert!(!out.contains('★'), "不应再有单一主版本标记，out = {out}");
+        let Body::Tree(items) = &view.body else {
+            panic!("expected tree body");
+        };
+        let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "dir:.",
+                "package.json",
+                "Cargo.toml",
+                "dir:src-tauri",
+                "src-tauri/Cargo.toml"
+            ]
+        );
+        assert_eq!(items[0].label, "工程根目录");
+        assert_eq!(items[0].detail.as_deref(), Some("已勾选 2/2 · 2 个工程"));
+        assert!(items[0].expanded);
+        assert_eq!(items[1].label, "package.json");
+        assert_eq!(items[3].label, "src-tauri");
+        assert_eq!(items[4].label, "Cargo.toml");
+        assert_eq!(items[4].parent.as_deref(), Some("dir:src-tauri"));
+        assert!(items[1].detail.as_deref().unwrap().contains("v9.8.7"));
+        assert!(items[1].detail.as_deref().unwrap().contains("JSON"));
+        assert!(items[1].detail.as_deref().unwrap().contains("已勾选"));
+        assert!(
+            view.status
+                .as_deref()
+                .unwrap()
+                .contains("已勾选 3/3 个工程"),
+            "status = {:?}",
+            view.status
+        );
+        assert_eq!(view.toolbar.len(), 8);
+        assert!(view.toolbar.iter().any(|b| b.id == "expand-all"));
+        assert!(view.toolbar.iter().any(|b| b.id == "collapse-all"));
+        assert!(view.toolbar.iter().any(|b| b.id == "patch"));
+        assert!(view.toolbar.iter().any(|b| b.id == "custom"));
     }
 
     #[test]
-    fn bump_command_updates_each_project_by_its_own_version() {
+    fn render_empty_project_shows_message() {
         let host = openidea_plugin::mock::MockHost::install();
-        host.add_file("package.json", "{\"version\": \"1.4.0\"}");
-        host.add_file("Cargo.toml", "[package]\nversion = \"0.9.0\"\n");
-        host.answer_next_prompt(Some(&["package.json", "Cargo.toml"])); // pick_many 勾选两个工程
-        host.answer_next_prompt(Some(&["minor"])); // pick 次版本
-        host.answer_next_prompt(Some(&[])); // confirm
-
-        let mut plugin = Main;
-        let out = plugin
-            .run_command("bump-version", &host.invocation(), None)
-            .unwrap()
+        let mut plugin = Main::default();
+        let view = plugin
+            .render(VIEW_ID, None, &host.invocation())
             .unwrap();
-        assert!(
-            out.contains("package.json: 1.4.0 → 1.5.0"),
-            "summary = {out}"
-        );
-        assert!(
-            out.contains("Cargo.toml: 0.9.0 → 0.10.0"),
-            "summary = {out}"
-        );
-
-        let project = host::invoking_project().unwrap();
-        assert_eq!(
-            project.read_file("package.json").unwrap(),
-            "{\"version\": \"1.5.0\"}"
-        );
-        assert_eq!(
-            project.read_file("Cargo.toml").unwrap(),
-            "[package]\nversion = \"0.10.0\"\n"
-        );
+        match &view.body {
+            Body::Message(text) => assert!(text.contains("未检测到")),
+            other => panic!("expected message body, got {other:?}"),
+        }
     }
 
     #[test]
-    fn bump_command_only_updates_selected_projects() {
+    fn collapse_and_expand_directory_hides_and_shows_children() {
+        let host = openidea_plugin::mock::MockHost::install();
+        host.add_file("package.json", "{\"version\": \"1.4.0\"}");
+        host.add_file("src-tauri/Cargo.toml", "[package]\nversion = \"1.2.3\"\n");
+        let mut plugin = Main::default();
+        let invocation = host.invocation();
+        plugin.render(VIEW_ID, None, &invocation).unwrap();
+
+        plugin
+            .handle(VIEW_ID, ViewEvent::Collapse("dir:.".into()), &invocation)
+            .unwrap();
+        let view = plugin.render(VIEW_ID, None, &invocation).unwrap();
+        let Body::Tree(items) = &view.body else {
+            panic!("expected tree body");
+        };
+        assert!(!items.iter().any(|i| i.key == "package.json"));
+        assert!(items.iter().any(|i| i.key == "src-tauri/Cargo.toml"));
+
+        plugin
+            .handle(VIEW_ID, ViewEvent::Expand("dir:.".into()), &invocation)
+            .unwrap();
+        let view = plugin.render(VIEW_ID, None, &invocation).unwrap();
+        let Body::Tree(items) = &view.body else {
+            panic!("expected tree body");
+        };
+        assert!(items.iter().any(|i| i.key == "package.json"));
+        assert_eq!(host.refreshed_views(), ["versions", "versions"]);
+    }
+
+    #[test]
+    fn expand_all_and_collapse_all_buttons_control_every_directory() {
+        let host = openidea_plugin::mock::MockHost::install();
+        host.add_file("package.json", "{\"version\": \"1.4.0\"}");
+        host.add_file("src-tauri/Cargo.toml", "[package]\nversion = \"1.2.3\"\n");
+        host.add_file("src-tauri/tauri.conf.json", "{\"version\": \"1.2.3\"}");
+        let mut plugin = Main::default();
+        let invocation = host.invocation();
+        plugin.render(VIEW_ID, None, &invocation).unwrap();
+
+        plugin
+            .handle(VIEW_ID, ViewEvent::Button("collapse-all".into()), &invocation)
+            .unwrap();
+        let view = plugin.render(VIEW_ID, None, &invocation).unwrap();
+        let Body::Tree(items) = &view.body else {
+            panic!("expected tree body");
+        };
+        assert!(!items.iter().any(|i| i.key == "package.json"));
+        assert!(!items.iter().any(|i| i.key == "src-tauri/Cargo.toml"));
+
+        plugin
+            .handle(VIEW_ID, ViewEvent::Button("expand-all".into()), &invocation)
+            .unwrap();
+        let view = plugin.render(VIEW_ID, None, &invocation).unwrap();
+        let Body::Tree(items) = &view.body else {
+            panic!("expected tree body");
+        };
+        assert!(items.iter().any(|i| i.key == "package.json"));
+        assert!(items.iter().any(|i| i.key == "src-tauri/Cargo.toml"));
+        assert!(items.iter().any(|i| i.key == "src-tauri/tauri.conf.json"));
+    }
+
+    #[test]
+    fn selecting_a_file_toggles_only_that_project_and_upgrade_respects_it() {
         let host = openidea_plugin::mock::MockHost::install();
         host.add_file("package.json", "{\"version\": \"1.4.0\"}");
         host.add_file("Cargo.toml", "[package]\nversion = \"0.9.0\"\n");
-        host.answer_next_prompt(Some(&["package.json"])); // 只勾选前端工程
-        host.answer_next_prompt(Some(&["patch"]));
-        host.answer_next_prompt(Some(&[])); // confirm
+        let mut plugin = Main::default();
+        let invocation = host.invocation();
 
-        let mut plugin = Main;
-        let out = plugin
-            .run_command("bump-version", &host.invocation(), None)
-            .unwrap()
+        plugin.render(VIEW_ID, None, &invocation).unwrap();
+        plugin
+            .handle(VIEW_ID, ViewEvent::Select("Cargo.toml".into()), &invocation)
             .unwrap();
-        assert!(out.contains("更新 1 个工程/文件"), "summary = {out}");
+        let view = plugin.render(VIEW_ID, None, &invocation).unwrap();
+        assert!(
+            view.status.as_deref().unwrap().contains("已勾选 1/2 个工程"),
+            "status = {:?}",
+            view.status
+        );
 
+        // 点升级按钮直接写入，无需任何 confirm / pick 回答。
+        plugin
+            .handle(VIEW_ID, ViewEvent::Button("patch".into()), &invocation)
+            .unwrap();
         let project = host::invoking_project().unwrap();
         assert_eq!(
             project.read_file("package.json").unwrap(),
@@ -783,14 +968,133 @@ mod tests {
     }
 
     #[test]
-    fn bump_command_cancel_selection_writes_nothing() {
+    fn upgrade_each_project_by_its_own_version() {
         let host = openidea_plugin::mock::MockHost::install();
         host.add_file("package.json", "{\"version\": \"1.4.0\"}");
-        host.answer_next_prompt(None); // pick_many 取消
+        host.add_file("Cargo.toml", "[package]\nversion = \"0.9.0\"\n");
+        let mut plugin = Main::default();
+        let invocation = host.invocation();
+        plugin.render(VIEW_ID, None, &invocation).unwrap();
 
-        let mut plugin = Main;
-        let out = plugin.run_command("bump-version", &host.invocation(), None).unwrap();
-        assert!(out.is_none(), "取消应返回 None");
+        plugin
+            .handle(VIEW_ID, ViewEvent::Button("minor".into()), &invocation)
+            .unwrap();
+        let project = host::invoking_project().unwrap();
+        assert_eq!(
+            project.read_file("package.json").unwrap(),
+            "{\"version\": \"1.5.0\"}"
+        );
+        assert_eq!(
+            project.read_file("Cargo.toml").unwrap(),
+            "[package]\nversion = \"0.10.0\"\n"
+        );
+    }
+
+    #[test]
+    fn select_all_and_clear_buttons_change_selection() {
+        let host = openidea_plugin::mock::MockHost::install();
+        host.add_file("package.json", "{\"version\": \"1.4.0\"}");
+        host.add_file("Cargo.toml", "[package]\nversion = \"0.9.0\"\n");
+        let mut plugin = Main::default();
+        let invocation = host.invocation();
+        plugin.render(VIEW_ID, None, &invocation).unwrap();
+
+        plugin
+            .handle(VIEW_ID, ViewEvent::Button("clear".into()), &invocation)
+            .unwrap();
+        let view = plugin.render(VIEW_ID, None, &invocation).unwrap();
+        assert!(
+            view.status.as_deref().unwrap().contains("已勾选 0/2 个工程"),
+            "status = {:?}",
+            view.status
+        );
+
+        plugin
+            .handle(VIEW_ID, ViewEvent::Button("select-all".into()), &invocation)
+            .unwrap();
+        let view = plugin.render(VIEW_ID, None, &invocation).unwrap();
+        assert!(
+            view.status.as_deref().unwrap().contains("已勾选 2/2 个工程"),
+            "status = {:?}",
+            view.status
+        );
+    }
+
+    #[test]
+    fn clicking_directory_toggles_all_its_children() {
+        let host = openidea_plugin::mock::MockHost::install();
+        host.add_file("package.json", "{\"version\": \"1.4.0\"}");
+        host.add_file("src-tauri/Cargo.toml", "[package]\nversion = \"1.2.3\"\n");
+        host.add_file("src-tauri/tauri.conf.json", "{\"version\": \"1.2.3\"}");
+        let mut plugin = Main::default();
+        let invocation = host.invocation();
+        plugin.render(VIEW_ID, None, &invocation).unwrap();
+
+        plugin
+            .handle(
+                VIEW_ID,
+                ViewEvent::Select("dir:src-tauri".into()),
+                &invocation,
+            )
+            .unwrap();
+        let view = plugin.render(VIEW_ID, None, &invocation).unwrap();
+        assert!(
+            view.status.as_deref().unwrap().contains("已勾选 1/3 个工程"),
+            "status = {:?}",
+            view.status
+        );
+
+        plugin
+            .handle(VIEW_ID, ViewEvent::Button("patch".into()), &invocation)
+            .unwrap();
+        let project = host::invoking_project().unwrap();
+        assert_eq!(
+            project.read_file("package.json").unwrap(),
+            "{\"version\": \"1.4.1\"}"
+        );
+        assert_eq!(
+            project.read_file("src-tauri/Cargo.toml").unwrap(),
+            "[package]\nversion = \"1.2.3\"\n"
+        );
+    }
+
+    #[test]
+    fn custom_version_button_sets_selected_projects() {
+        let host = openidea_plugin::mock::MockHost::install();
+        host.add_file("package.json", "{\"version\": \"1.4.0\"}");
+        host.add_file("Cargo.toml", "[package]\nversion = \"0.9.0\"\n");
+        host.answer_next_prompt(Some(&["2.1.0-beta.1"]));
+        let mut plugin = Main::default();
+        let invocation = host.invocation();
+        plugin.render(VIEW_ID, None, &invocation).unwrap();
+
+        plugin
+            .handle(VIEW_ID, ViewEvent::Button("custom".into()), &invocation)
+            .unwrap();
+        let project = host::invoking_project().unwrap();
+        assert_eq!(
+            project.read_file("package.json").unwrap(),
+            "{\"version\": \"2.1.0-beta.1\"}"
+        );
+        assert_eq!(
+            project.read_file("Cargo.toml").unwrap(),
+            "[package]\nversion = \"2.1.0-beta.1\"\n"
+        );
+    }
+
+    #[test]
+    fn custom_version_button_rejects_invalid_version() {
+        let host = openidea_plugin::mock::MockHost::install();
+        host.add_file("package.json", "{\"version\": \"1.4.0\"}");
+        host.answer_next_prompt(Some(&["v2"]));
+        let mut plugin = Main::default();
+        let invocation = host.invocation();
+        plugin.render(VIEW_ID, None, &invocation).unwrap();
+
+        let err = plugin
+            .handle(VIEW_ID, ViewEvent::Button("custom".into()), &invocation)
+            .unwrap_err();
+        assert!(err.to_string().contains("目标版本号格式无法识别"), "{err}");
         assert_eq!(
             host::invoking_project()
                 .unwrap()
@@ -798,5 +1102,152 @@ mod tests {
                 .unwrap(),
             "{\"version\": \"1.4.0\"}"
         );
+    }
+
+    fn tagged_host() -> openidea_plugin::mock::MockHost {
+        let host = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "vcs.read",
+            "process:git",
+        ]);
+        host.add_file("package.json", "{\"version\": \"1.4.0\"}");
+        host.add_file("src-tauri/Cargo.toml", "[package]\nversion = \"1.2.3\"\n");
+        host.set_vcs_repositories(vec![
+            openidea_plugin::RepositoryInfo {
+                root: "/project".into(),
+                ..Default::default()
+            },
+            openidea_plugin::RepositoryInfo {
+                root: "/project/src-tauri".into(),
+                relative_path: "src-tauri".into(),
+                ..Default::default()
+            },
+        ]);
+        host.on_process("git", |_, _| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        });
+        host
+    }
+
+    fn change(path: &str, old: &str, new: &str) -> FileChange {
+        FileChange {
+            path: path.into(),
+            old: old.into(),
+            new: new.into(),
+        }
+    }
+
+    #[test]
+    fn tags_each_changed_file_in_its_own_repository() {
+        let host = tagged_host();
+        let project = host::invoking_project().unwrap();
+        let report = tag_upgraded_files(
+            &project,
+            &[
+                change("package.json", "1.4.0", "1.5.0"),
+                change("src-tauri/Cargo.toml", "1.2.3", "1.3.0"),
+            ],
+        );
+        assert!(report.contains("已打标签"), "{report}");
+        let runs = host.process_runs();
+        assert_eq!(runs.len(), 2, "runs = {runs:?}");
+        assert!(runs.iter().all(|r| r.program == "git"));
+        assert_eq!(runs[0].args, ["-C", "/project", "tag", "v1.5.0"]);
+        assert_eq!(
+            runs[1].args,
+            ["-C", "/project/src-tauri", "tag", "v1.3.0"]
+        );
+    }
+
+    #[test]
+    fn tags_deduplicate_the_same_repo_and_version() {
+        let host = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["vcs.read", "process:git"]);
+        host.add_file("package.json", "{\"version\": \"2.0.0\"}");
+        host.add_file("Cargo.toml", "[package]\nversion = \"2.0.0\"\n");
+        host.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+            root: "/project".into(),
+            ..Default::default()
+        }]);
+        host.on_process("git", |_, _| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        });
+        let report = tag_upgraded_files(
+            &host::invoking_project().unwrap(),
+            &[
+                change("package.json", "1.4.0", "2.0.0"),
+                change("Cargo.toml", "0.9.0", "2.0.0"),
+            ],
+        );
+        assert!(report.contains("v2.0.0"), "{report}");
+        assert_eq!(host.process_runs().len(), 1, "one tag per repo and version");
+    }
+
+    #[test]
+    fn missing_capability_skips_tagging_without_failure() {
+        let host =
+            openidea_plugin::mock::MockHost::install().with_capabilities(&["vcs.read"]);
+        host.add_file("package.json", "{\"version\": \"1.4.0\"}");
+        let report = tag_upgraded_files(
+            &host::invoking_project().unwrap(),
+            &[change("package.json", "1.4.0", "1.5.0")],
+        );
+        assert!(report.contains("未打标签"), "{report}");
+        assert!(host.process_runs().is_empty());
+    }
+
+    #[test]
+    fn git_failure_is_reported_without_blocking_other_tags() {
+        let host = tagged_host();
+        host.on_process("git", |args, _| {
+            if args.iter().any(|a| a == "v1.3.0") {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(128),
+                    stdout: "fatal: tag already exists".into(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        });
+        let report = tag_upgraded_files(
+            &host::invoking_project().unwrap(),
+            &[
+                change("package.json", "1.4.0", "1.5.0"),
+                change("src-tauri/Cargo.toml", "1.2.3", "1.3.0"),
+            ],
+        );
+        assert!(report.contains("已打标签"), "{report}");
+        assert!(report.contains("打标签失败"), "{report}");
+        assert!(report.contains("tag already exists"), "{report}");
+        assert_eq!(host.process_runs().len(), 2);
+    }
+
+    #[test]
+    fn upgrade_button_creates_tags_for_selected_projects() {
+        let host = tagged_host();
+        let mut plugin = Main::default();
+        let invocation = host.invocation();
+        plugin.render(VIEW_ID, None, &invocation).unwrap();
+        plugin
+            .handle(VIEW_ID, ViewEvent::Button("patch".into()), &invocation)
+            .unwrap();
+        let runs = host.process_runs();
+        assert_eq!(runs.len(), 2, "runs = {runs:?}");
+        assert!(runs[0].args.iter().any(|a| a == "v1.4.1"));
+        assert!(runs[1].args.iter().any(|a| a == "v1.2.4"));
     }
 }
